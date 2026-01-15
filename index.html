@@ -92,6 +92,8 @@
   <script type="text/babel">
     const { useState, useEffect, useRef } = React;
 
+        // IMPORTANTE: Para que la plataforma en PC vea al teléfono, 
+        // AMBOS deben usar las mismas credenciales de Firebase aquí.
         const fallbackConfig = {
             apiKey: "", 
             authDomain: "georace-sample.firebaseapp.com",
@@ -135,17 +137,20 @@
                     const params = new URLSearchParams(window.location.search);
                     const rid = params.get('runnerId');
 
-                    // Establecer URL base por defecto
+                    // Detectar URL de GitHub Pages automáticamente
                     if (window.location.protocol !== 'file:') {
-                        setCustomBaseUrl(window.location.origin + window.location.pathname);
+                        const currentUrl = window.location.origin + window.location.pathname;
+                        setCustomBaseUrl(currentUrl);
+                    } else {
+                        setCustomBaseUrl("https://rads3003.github.io/RACE/");
                     }
 
                     try {
                         const config = (typeof __firebase_config !== 'undefined' && __firebase_config) 
                             ? JSON.parse(__firebase_config) 
-                            : fallbackConfig;
+                            : (fallbackConfig.apiKey ? fallbackConfig : null);
 
-                        if (window.FB_CORE && config.apiKey) {
+                        if (window.FB_CORE && config) {
                             const app = window.FB_CORE.initializeApp(config);
                             authRef.current = window.FB_CORE.getAuth(app);
                             dbRef.current = window.FB_CORE.getFirestore(app);
@@ -162,55 +167,53 @@
                         else setView('operator-ui');
 
                     } catch (e) {
+                        console.error("Firebase Init Error:", e);
                         setView(rid ? 'runner-ui' : 'operator-ui');
                     }
                 };
                 init();
             }, []);
 
-            // Seguimiento GPS Automático al escanear
+            // Seguimiento GPS - Lógica de actualización
             useEffect(() => {
-                if (view !== 'runner-ui') return;
+                if (view !== 'runner-ui' || !isFirebaseReady) return;
                 const rid = new URLSearchParams(window.location.search).get('runnerId');
 
-                const startTracking = () => {
-                    if (!navigator.geolocation) {
-                        setGpsError("GPS no soportado.");
-                        return;
-                    }
+                const watchId = navigator.geolocation.watchPosition((pos) => {
+                    const update = {
+                        location: { lat: pos.coords.latitude, lng: pos.coords.longitude },
+                        speed: (pos.coords.speed || 0) * 3.6,
+                        lastSeen: Date.now()
+                    };
+                    setRunnerData(prev => ({ ...prev, ...update }));
+                    
+                    const appId = typeof __app_id !== 'undefined' ? __app_id : 'georace-v1';
+                    window.FB_CORE.updateDoc(window.FB_CORE.doc(dbRef.current, 'artifacts', appId, 'public', 'data', 'participants', rid), update)
+                    .catch(e => console.error("Error enviando GPS:", e));
 
-                    navigator.geolocation.watchPosition((pos) => {
-                        const update = {
-                            location: { lat: pos.coords.latitude, lng: pos.coords.longitude },
-                            speed: (pos.coords.speed || 0) * 3.6,
-                            lastSeen: Date.now()
-                        };
-                        setRunnerData(prev => ({ ...prev, ...update }));
-                        if (isFirebaseReady) {
-                            const appId = typeof __app_id !== 'undefined' ? __app_id : 'georace-v1';
-                            window.FB_CORE.updateDoc(window.FB_CORE.doc(dbRef.current, 'artifacts', appId, 'public', 'data', 'participants', rid), update);
-                        }
-                    }, (err) => {
-                        setGpsError(err.code === 1 ? "Habilita el GPS en tu navegador." : "Buscando satélites...");
-                    }, { enableHighAccuracy: true });
-                };
+                }, (err) => {
+                    setGpsError(err.code === 1 ? "Habilita el GPS en tu navegador." : "Buscando señal...");
+                }, { enableHighAccuracy: true, timeout: 10000, maximumAge: 0 });
 
-                startTracking();
+                return () => navigator.geolocation.clearWatch(watchId);
             }, [view, isFirebaseReady]);
 
-            // Operador: Escuchar Atletas
+            // Operador: Escucha en tiempo real de la base de datos
             useEffect(() => {
                 if (!isFirebaseReady || view !== 'operator-ui') return;
                 const appId = typeof __app_id !== 'undefined' ? __app_id : 'georace-v1';
                 const q = window.FB_CORE.collection(dbRef.current, 'artifacts', appId, 'public', 'data', 'participants');
+                
                 return window.FB_CORE.onSnapshot(q, (snap) => {
                     const list = [];
                     snap.forEach(doc => list.push({ id: doc.id, ...doc.data() }));
                     setParticipants(list);
+                }, (error) => {
+                    console.error("Snapshot error:", error);
                 });
             }, [isFirebaseReady, view]);
 
-            // Operador: Mapa
+            // Mapa Leaflet
             useEffect(() => {
                 if (view === 'operator-ui' && !mapInstance.current) {
                     const container = document.getElementById('map-view');
@@ -222,40 +225,41 @@
                 }
             }, [view]);
 
+            // Sincronizar Marcadores
             useEffect(() => {
                 if (view === 'operator-ui' && mapInstance.current) {
                     participants.forEach(p => {
                         if (!p.location || p.location.lat === 0) return;
+                        const pos = [p.location.lat, p.location.lng];
                         if (markers.current[p.id]) {
-                            markers.current[p.id].setLatLng([p.location.lat, p.location.lng]);
+                            markers.current[p.id].setLatLng(pos);
                         } else {
                             const icon = L.divIcon({
                                 className: 'custom-icon',
-                                html: `<div class="relative w-4 h-4"><div class="runner-pulse" style="background:${p.color}"></div><div class="w-4 h-4 rounded-full border-2 border-white" style="background:${p.color}"></div></div>`,
+                                html: `<div class="relative w-4 h-4"><div class="runner-pulse" style="background:${p.color}"></div><div class="w-4 h-4 rounded-full border-2 border-white shadow-lg" style="background:${p.color}"></div></div>`,
                                 iconSize: [16, 16]
                             });
-                            markers.current[p.id] = L.marker([p.location.lat, p.location.lng], { icon }).addTo(mapInstance.current);
-                            if (Object.keys(markers.current).length === 1) mapInstance.current.flyTo([p.location.lat, p.location.lng], 15);
+                            markers.current[p.id] = L.marker(pos, { icon }).addTo(mapInstance.current).bindTooltip(p.name);
+                            if (Object.keys(markers.current).length === 1) mapInstance.current.flyTo(pos, 15);
                         }
                     });
                 }
             }, [participants]);
 
             const generateQRUrl = (rid) => {
-                const base = customBaseUrl || "https://georace.live/index.html";
+                const base = customBaseUrl || "https://rads3003.github.io/RACE/";
                 const url = new URL(base);
                 url.searchParams.set('runnerId', rid);
-                url.searchParams.set('t', Date.now()); // Evitar cache
                 return url.toString();
             };
 
             const handleRegister = async (e) => {
                 e.preventDefault();
                 if (!regForm.name || !regForm.bib) return;
-                const newId = 'RUNNER_' + Math.random().toString(36).substr(2, 5).toUpperCase();
-                const colors = ['#ccff00', '#00f0ff', '#ff0099', '#a855f7'];
+                const newId = 'RUNNER_' + Math.random().toString(36).substr(2, 6).toUpperCase();
+                const colors = ['#ccff00', '#00f0ff', '#ff0099', '#a855f7', '#fb923c'];
                 const data = {
-                    name: regForm.name,
+                    name: regForm.name.toUpperCase(),
                     bib: regForm.bib,
                     color: colors[participants.length % colors.length],
                     speed: 0,
@@ -270,15 +274,14 @@
                 setShowQR(newId);
             };
 
-            if (view === 'loading') return <div className="h-screen bg-race-dark flex items-center justify-center font-black italic text-volt animate-pulse uppercase tracking-widest">Iniciando...</div>;
+            if (view === 'loading') return <div className="h-screen bg-race-dark flex items-center justify-center font-black italic text-volt animate-pulse uppercase tracking-widest">Iniciando GeoRace...</div>;
 
-            // --- VISTA DISPOSITIVO MÓVIL (ESCANEADO) ---
             if (view === 'runner-ui') {
                 return (
                     <div className="h-screen bg-race-dark flex flex-col p-8 items-center justify-between text-center">
                         <div className="w-full">
                             <div className="text-2xl font-black italic race-gradient-text">GEORACE</div>
-                            <div className="text-[10px] text-volt font-bold uppercase tracking-widest mt-1">Sincronización Exitosa</div>
+                            <div className="text-[10px] text-volt font-bold uppercase tracking-widest mt-1">Atleta en Carrera</div>
                         </div>
 
                         <div className="flex flex-col items-center">
@@ -289,64 +292,60 @@
                         </div>
 
                         <div className="w-full space-y-4">
-                            <div className={`glass-panel p-6 rounded-3xl border-2 ${gpsError ? 'border-hot-pink/30' : 'border-volt/20'}`}>
+                            <div className={`glass-panel p-6 rounded-3xl border-2 transition-colors ${gpsError ? 'border-hot-pink/50' : 'border-volt/20'}`}>
                                 <div className="flex items-center justify-center gap-3 mb-2">
-                                    <div className={`w-3 h-3 rounded-full ${gpsError ? 'bg-hot-pink' : 'bg-volt animate-ping'}`} />
-                                    <span className="font-black uppercase text-sm">{gpsError ? 'Error de Señal' : 'Enviando Posición'}</span>
+                                    <div className={`w-3 h-3 rounded-full ${gpsError ? 'bg-hot-pink shadow-[0_0_10px_#ff0099]' : 'bg-volt animate-ping'}`} />
+                                    <span className="font-black uppercase text-sm tracking-widest">{gpsError ? 'Error de GPS' : 'Transmitiendo'}</span>
                                 </div>
                                 <p className="text-[10px] text-gray-400 font-bold uppercase">
-                                    {gpsError || 'Mantén el navegador abierto durante la carrera'}
+                                    {gpsError || 'La plataforma te está siguiendo en vivo'}
                                 </p>
                             </div>
-
-                            {/* Botón de Emergencia para salir de visores de QR */}
-                            <button 
-                                onClick={() => window.open(window.location.href, '_blank')}
-                                className="w-full py-4 rounded-2xl bg-white/5 border border-white/10 text-[10px] font-black uppercase tracking-widest flex items-center justify-center gap-2"
-                            >
-                                <Icon name="external" size={14} /> Abrir en Navegador Externo
-                            </button>
+                            <p className="text-[9px] text-white/30 font-bold uppercase">No cierres esta ventana durante la actividad</p>
                         </div>
                     </div>
                 );
             }
 
-            // --- VISTA OPERADOR (PC) ---
             return (
                 <div className="h-screen bg-race-dark flex p-4 gap-4 overflow-hidden">
                     <div className="w-80 flex flex-col gap-4">
-                        <div className="glass-panel p-6 rounded-[2rem]">
+                        <div className="glass-panel p-6 rounded-[2rem] border-white/10">
                             <h1 className="text-2xl font-black italic race-gradient-text mb-6">GEORACE</h1>
                             
                             <div className="mb-6">
-                                <label className="text-[9px] font-bold text-gray-500 uppercase ml-2 mb-1 block">URL Base del Evento</label>
+                                <label className="text-[9px] font-bold text-gray-500 uppercase ml-2 mb-1 block tracking-widest">URL del Repositorio</label>
                                 <input 
                                     value={customBaseUrl} 
                                     onChange={e => setCustomBaseUrl(e.target.value)} 
-                                    placeholder="https://tu-evento.com" 
                                     className="w-full bg-white/5 border border-white/10 rounded-xl p-3 text-[10px] text-volt font-mono outline-none focus:border-volt"
                                 />
+                                <p className="text-[8px] text-gray-600 mt-2 px-1">Asegura que coincida con tu GitHub Pages.</p>
                             </div>
 
                             <form onSubmit={handleRegister} className="space-y-3">
-                                <input value={regForm.name} onChange={e => setRegForm({...regForm, name: e.target.value})} placeholder="NOMBRE" className="w-full bg-white/5 border border-white/10 rounded-xl p-3 text-xs font-bold uppercase outline-none focus:border-volt" />
+                                <input value={regForm.name} onChange={e => setRegForm({...regForm, name: e.target.value})} placeholder="NOMBRE DEL CORREDOR" className="w-full bg-white/5 border border-white/10 rounded-xl p-3 text-xs font-bold uppercase outline-none focus:border-volt" />
                                 <div className="flex gap-2">
                                     <input value={regForm.bib} onChange={e => setRegForm({...regForm, bib: e.target.value})} placeholder="BIB #" className="w-20 bg-white/5 border border-white/10 rounded-xl p-3 text-xs font-black text-center outline-none focus:border-volt" />
-                                    <button className="flex-1 bg-volt text-black font-black uppercase text-[10px] rounded-xl">Crear QR</button>
+                                    <button className="flex-1 bg-volt text-black font-black uppercase text-[10px] rounded-xl hover:bg-white transition-colors shadow-lg shadow-volt/10">Generar QR</button>
                                 </div>
                             </form>
                         </div>
 
-                        <div className="glass-panel flex-1 rounded-[2rem] overflow-hidden flex flex-col">
-                            <div className="p-4 border-b border-white/5 text-[10px] font-black text-gray-500 uppercase tracking-widest">Participantes</div>
+                        <div className="glass-panel flex-1 rounded-[2rem] overflow-hidden flex flex-col border-white/10">
+                            <div className="p-4 border-b border-white/5 flex justify-between items-center">
+                                <span className="text-[10px] font-black text-gray-500 uppercase tracking-widest">Atletas Conectados</span>
+                                <div className="px-2 py-0.5 bg-volt/10 rounded text-[10px] text-volt font-black">{participants.length}</div>
+                            </div>
                             <div className="flex-1 overflow-y-auto p-4 space-y-2">
+                                {participants.length === 0 && <div className="text-[10px] text-center text-gray-600 py-10 uppercase font-bold">Sin atletas registrados</div>}
                                 {participants.map(p => (
-                                    <div key={p.id} className="bg-white/5 p-3 rounded-2xl flex items-center justify-between border border-white/5">
+                                    <div key={p.id} className="bg-white/5 p-3 rounded-2xl flex items-center justify-between border border-white/5 group hover:border-white/20 transition-all">
                                         <div className="flex items-center gap-3">
                                             <div className="w-8 h-8 rounded-lg bg-black flex items-center justify-center font-black text-xs border" style={{borderColor: p.color, color: p.color}}>{p.bib}</div>
                                             <div>
-                                                <div className="text-[10px] font-black uppercase truncate w-24">{p.name}</div>
-                                                <div className="text-[8px] text-gray-500 font-bold">{p.speed.toFixed(1)} KM/H</div>
+                                                <div className="text-[10px] font-black uppercase truncate w-24 text-white/90">{p.name}</div>
+                                                <div className="text-[8px] text-gray-500 font-bold">{p.location?.lat !== 0 ? `${p.speed.toFixed(1)} KM/H` : 'ESPERANDO GPS'}</div>
                                             </div>
                                         </div>
                                         <button onClick={() => setShowQR(p.id)} className="p-2 text-gray-500 hover:text-volt transition-colors"><Icon name="qr" size={16} /></button>
@@ -358,34 +357,45 @@
 
                     <div className="flex-1 rounded-[3rem] border border-white/10 overflow-hidden relative shadow-2xl">
                         <div id="map-view" className="w-full h-full" />
-                        <button 
-                            onClick={() => navigator.geolocation.getCurrentPosition(p => mapInstance.current.flyTo([p.coords.latitude, p.coords.longitude], 16))}
-                            className="absolute bottom-8 right-8 z-[1000] bg-race-dark/80 backdrop-blur p-4 rounded-2xl border border-white/10 text-volt hover:scale-105 transition-transform"
-                        >
-                            <Icon name="crosshair" />
-                        </button>
+                        <div className="absolute top-6 right-6 z-[1000] flex flex-col gap-2">
+                            <button 
+                                onClick={() => {
+                                    if (navigator.geolocation) {
+                                        navigator.geolocation.getCurrentPosition(p => mapInstance.current.flyTo([p.coords.latitude, p.coords.longitude], 16));
+                                    }
+                                }}
+                                className="bg-race-dark/80 backdrop-blur p-4 rounded-2xl border border-white/10 text-volt hover:bg-volt hover:text-black transition-all shadow-xl"
+                            >
+                                <Icon name="crosshair" />
+                            </button>
+                        </div>
+                        
+                        {/* Indicador de conexión */}
+                        <div className="absolute bottom-6 left-6 z-[1000] bg-black/60 backdrop-blur px-4 py-2 rounded-full border border-white/10 flex items-center gap-2">
+                            <div className={`w-2 h-2 rounded-full ${isFirebaseReady ? 'bg-volt animate-pulse' : 'bg-hot-pink'}`} />
+                            <span className="text-[10px] font-black uppercase tracking-widest">{isFirebaseReady ? 'Nube Conectada' : 'Error de Conexión'}</span>
+                        </div>
                     </div>
 
-                    {/* MODAL QR DE ESCANEO DIRECTO */}
                     {showQR && (
                         <div className="fixed inset-0 z-[5000] bg-black/95 backdrop-blur-xl flex items-center justify-center p-6">
-                            <div className="glass-panel p-10 rounded-[3rem] text-center max-w-sm w-full border border-volt/20">
-                                <h3 className="text-xl font-black italic mb-2 uppercase">Escanear para Vincular</h3>
-                                <p className="text-[10px] text-gray-400 font-bold mb-8 uppercase tracking-widest">Corredor: {participants.find(p=>p.id===showQR)?.name}</p>
+                            <div className="glass-panel p-10 rounded-[3.5rem] text-center max-w-sm w-full border border-volt/30 shadow-[0_0_100px_rgba(204,255,0,0.1)]">
+                                <h3 className="text-xl font-black italic mb-2 uppercase tracking-tight">Escanear para Vincular</h3>
+                                <p className="text-[10px] text-gray-400 font-bold mb-8 uppercase tracking-widest">Atleta: {participants.find(p=>p.id===showQR)?.name}</p>
                                 
-                                <div className="bg-white p-6 rounded-[2.5rem] inline-block mb-8 shadow-[0_0_50px_rgba(204,255,0,0.2)]">
+                                <div className="bg-white p-6 rounded-[2.5rem] inline-block mb-8 border-4 border-volt/20">
                                     <img 
                                         src={`https://api.qrserver.com/v1/create-qr-code/?size=250x250&data=${encodeURIComponent(generateQRUrl(showQR))}`} 
                                         className="w-48 h-48"
-                                        alt="Escanea este QR"
+                                        alt="QR"
                                     />
                                 </div>
                                 
                                 <div className="space-y-4">
-                                    <div className="bg-volt/10 p-4 rounded-xl border border-volt/20 text-[9px] text-volt font-black uppercase leading-relaxed">
-                                        Tras escanear, el teléfono pedirá permiso de ubicación.<br/>Debe ser aceptado para el seguimiento.
+                                    <div className="bg-volt/10 p-4 rounded-xl border border-volt/20 text-[9px] text-volt font-black uppercase leading-relaxed tracking-widest">
+                                        Vínculo automático mediante GitHub Pages
                                     </div>
-                                    <button onClick={() => setShowQR(null)} className="w-full py-4 rounded-xl bg-white/5 text-white font-black text-[10px] uppercase border border-white/10">Cerrar</button>
+                                    <button onClick={() => setShowQR(null)} className="w-full py-4 rounded-2xl bg-white/5 text-white font-black text-[10px] uppercase border border-white/10 hover:bg-white/10 transition-all">Cerrar</button>
                                 </div>
                             </div>
                         </div>
